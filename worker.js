@@ -211,6 +211,11 @@ export default {
     }
 
     try {
+      const body = await parseRequestBody(request);
+      if (body && (body.action === 'admin-2fa-status' || body.action === 'admin-2fa-verify')) {
+        return await handleAdmin2FA(body, env);
+      }
+
       const saRaw = env.FIREBASE_SERVICE_ACCOUNT;
       if (!saRaw) {
         return jsonResponse({ ok: false, error: 'Secret FIREBASE_SERVICE_ACCOUNT belum diatur di Cloudflare Worker.' }, 500);
@@ -222,7 +227,6 @@ export default {
       const docPrefix = `projects/${projectId}/databases/(default)/documents`;
       const headers = { Authorization: `Bearer ${accessToken}` };
 
-      const body = await parseRequestBody(request);
       if (body && body.action === 'mp-submit') {
         return await handleMasterPulsaSubmit(body, baseUrl, docPrefix, headers);
       }
@@ -945,4 +949,66 @@ async function tryMatchAndCompleteMpOrder(parsed, message, sender62, baseUrl, do
     systemFee,
     masterMarkup
   });
+}
+
+// ==================== ADMIN 2FA (TOTP / GOOGLE AUTHENTICATOR) ====================
+function base32ToBytes(base32) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = String(base32 || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = '';
+  for (let i = 0; i < clean.length; i++) {
+    const val = alphabet.indexOf(clean[i]);
+    if (val === -1) continue;
+    bits += val.toString(2).padStart(5, '0');
+  }
+  const bytes = new Uint8Array(Math.floor(bits.length / 8));
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+  }
+  return bytes;
+}
+
+async function generateTotpCode(secretBase32, counter) {
+  const keyBytes = base32ToBytes(secretBase32);
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-1' },
+    false,
+    ['sign']
+  );
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  view.setUint32(0, Math.floor(counter / 0x100000000), false);
+  view.setUint32(4, counter >>> 0, false);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, buf));
+  const offset = sig[sig.length - 1] & 0x0f;
+  const binCode =
+    ((sig[offset] & 0x7f) << 24) |
+    ((sig[offset + 1] & 0xff) << 16) |
+    ((sig[offset + 2] & 0xff) << 8) |
+    (sig[offset + 3] & 0xff);
+  return String(binCode % 1000000).padStart(6, '0');
+}
+
+async function handleAdmin2FA(body, env) {
+  const secret = String(env.ADMIN_TOTP_SECRET || '').trim().toUpperCase().replace(/[^A-Z2-7]/g, '');
+  if (body.action === 'admin-2fa-status') {
+    return jsonResponse({ ok: true, enabled: secret.length >= 16 }, 200);
+  }
+  if (secret.length < 16) {
+    return jsonResponse({ ok: true, enabled: false, verified: true }, 200);
+  }
+  const code = String(body.code || '').replace(/[^0-9]/g, '');
+  if (code.length !== 6) {
+    return jsonResponse({ ok: false, verified: false, error: 'Masukkan 6 digit angka dari Google Authenticator.' }, 400);
+  }
+  const nowCounter = Math.floor(Date.now() / 1000 / 30);
+  for (const offset of [-1, 0, 1]) {
+    const expected = await generateTotpCode(secret, nowCounter + offset);
+    if (expected === code) {
+      return jsonResponse({ ok: true, enabled: true, verified: true }, 200);
+    }
+  }
+  return jsonResponse({ ok: false, enabled: true, verified: false, error: 'Kode Google Authenticator salah atau sudah kedaluwarsa.' }, 401);
 }
