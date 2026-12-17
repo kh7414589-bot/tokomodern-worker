@@ -223,6 +223,9 @@ export default {
       const headers = { Authorization: `Bearer ${accessToken}` };
 
       const body = await parseRequestBody(request);
+      if (body && body.action === 'mp-submit') {
+        return await handleMasterPulsaSubmit(body, baseUrl, docPrefix, headers);
+      }
       const sender62 = normalize62(body.sender || body.pengirim || '');
       const message = String(body.message || body.pesan || '').trim();
       if (!sender62 || !message) {
@@ -271,12 +274,14 @@ export default {
       });
 
       if (pendingDocs.length === 0) {
+        const mpRes = await tryMatchAndCompleteMpOrder(parsed, message, sender62, baseUrl, docPrefix, headers);
+        if (mpRes) return mpRes;
         await writeWebhookLog(baseUrl, docPrefix, headers, {
           sender: sender62,
           message,
-          result: 'matched:false (Tidak ada pesanan PPOB Pending)'
+          result: 'matched:false (Tidak ada pesanan PPOB/MP Pending)'
         });
-        return jsonResponse({ ok: true, matched: false, reason: 'Tidak ada pesanan PPOB Pending' });
+        return jsonResponse({ ok: true, matched: false, reason: 'Tidak ada pesanan PPOB/MP Pending' });
       }
 
       pendingDocs.sort((a, b) => readNumField(a.fields?.createdAt) - readNumField(b.fields?.createdAt));
@@ -291,6 +296,8 @@ export default {
       });
 
       if (!matchedDoc) {
+        const mpRes = await tryMatchAndCompleteMpOrder(parsed, message, sender62, baseUrl, docPrefix, headers);
+        if (mpRes) return mpRes;
         await writeWebhookLog(baseUrl, docPrefix, headers, {
           sender: sender62,
           message,
@@ -522,7 +529,7 @@ async function runDailyMotivasiCron(env) {
     const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
     const projectId = sa.project_id || 'qmc-baru';
     const accessToken = await getGoogleAccessToken(sa);
-    const baseUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)`;
     const docPrefix = `projects/${projectId}/databases/(default)/documents`;
     const headers = {
       Authorization: `Bearer ${accessToken}`,
@@ -648,4 +655,294 @@ async function runDailyMotivasiCron(env) {
   } catch (err) {
     console.error('runDailyMotivasiCron error:', err);
   }
+}
+
+
+function getStartOfTodayWibMsWorker() {
+  const wibOffset = 7 * 60 * 60 * 1000;
+  const nowWib = new Date(Date.now() + wibOffset);
+  const startWibUtc = Date.UTC(nowWib.getUTCFullYear(), nowWib.getUTCMonth(), nowWib.getUTCDate(), 0, 0, 0, 0);
+  return startWibUtc - wibOffset;
+}
+
+function normPhone08(raw) {
+  let d = String(raw || '').replace(/[^0-9]/g, '');
+  if (!d) return '';
+  if (d.startsWith('62')) d = '0' + d.slice(2);
+  else if (!d.startsWith('0') && d.startsWith('8')) d = '0' + d;
+  return d;
+}
+
+async function handleMasterPulsaSubmit(body, baseUrl, docPrefix, headers) {
+  try {
+    const orderId = String(body.orderId || '').trim();
+    if (!orderId) return jsonResponse({ ok: false, error: 'orderId wajib diisi' }, 400);
+
+    const orderDoc = await firestoreGetDoc(baseUrl, headers, `mpOrders/${orderId}`);
+    if (!orderDoc) return jsonResponse({ ok: false, error: 'Order Master Pulsa tidak ditemukan' }, 404);
+    const f = orderDoc.fields || {};
+    if (readStrField(f.status) !== 'Pending') {
+      return jsonResponse({ ok: false, error: 'Order sudah diproses sebelumnya' }, 400);
+    }
+
+    const userId = readStrField(f.userId);
+    const productId = readStrField(f.productId);
+    const orderType = readStrField(f.type) || 'pulsa';
+    const targetNumber = readStrField(f.targetNumber);
+    const waCode = readStrField(f.waCode);
+
+    const [userDoc, prodDoc, gwDoc] = await Promise.all([
+      firestoreGetDoc(baseUrl, headers, `mpUsers/${userId}`),
+      firestoreGetDoc(baseUrl, headers, `ppobProducts/${productId}`),
+      firestoreGetDoc(baseUrl, headers, 'settings/waGateway')
+    ]);
+
+    if (!userDoc) return jsonResponse({ ok: false, error: 'Akun Master/Agen tidak ditemukan' }, 404);
+    if (readStrField(userDoc.fields?.status) !== 'approved') {
+      return jsonResponse({ ok: false, error: 'Akun belum aktif atau diblokir' }, 403);
+    }
+    if (!prodDoc) return jsonResponse({ ok: false, error: 'Produk PPOB tidak ditemukan' }, 404);
+
+    const userRole = readStrField(userDoc.fields?.role) || 'master';
+    const depositSaldo = readNumField(userDoc.fields?.depositSaldo);
+    const modalPrice = readNumField(prodDoc.fields?.modalPrice);
+    const systemFee = 100;
+    let masterMarkup = 0;
+    if (userRole === 'agen') {
+      masterMarkup = Math.min(200, Math.max(0, readNumField(userDoc.fields?.markup)));
+    }
+    const totalCharge = modalPrice + systemFee + masterMarkup;
+
+    if (depositSaldo < totalCharge) {
+      await firestoreCommit(baseUrl, headers, [{
+        update: {
+          name: `${docPrefix}/mpOrders/${orderId}`,
+          fields: {
+            status: { stringValue: 'Gagal' },
+            replyMessage: { stringValue: `Saldo deposit tidak cukup (butuh Rp ${totalCharge.toLocaleString('id-ID')})` },
+            completedAt: { integerValue: String(Date.now()) }
+          }
+        },
+        updateMask: { fieldPaths: ['status', 'replyMessage', 'completedAt'] }
+      }]);
+      return jsonResponse({ ok: false, error: `Saldo deposit tidak cukup (butuh Rp ${totalCharge.toLocaleString('id-ID')})` }, 400);
+    }
+
+    // Global same-day WIB anti-duplicate check across ppobOrders AND mpOrders for pulsa/data
+    if (orderType === 'pulsa' || orderType === 'data') {
+      const startMs = getStartOfTodayWibMsWorker();
+      const normTarget = normPhone08(targetNumber);
+      const [todayPpob, todayMp] = await Promise.all([
+        firestoreRunQuery(baseUrl, headers, {
+          from: [{ collectionId: 'ppobOrders' }],
+          where: { fieldFilter: { field: { fieldPath: 'createdAt' }, op: 'GREATER_THAN_OR_EQUAL', value: { integerValue: String(startMs) } } },
+          limit: 500
+        }),
+        firestoreRunQuery(baseUrl, headers, {
+          from: [{ collectionId: 'mpOrders' }],
+          where: { fieldFilter: { field: { fieldPath: 'createdAt' }, op: 'GREATER_THAN_OR_EQUAL', value: { integerValue: String(startMs) } } },
+          limit: 500
+        })
+      ]);
+      const combined = [...todayPpob, ...todayMp];
+      const dup = combined.find(d => {
+        const oid = d.name.split('/').pop();
+        if (oid === orderId) return false;
+        const df = d.fields || {};
+        if ((readStrField(df.status) || 'Pending') === 'Gagal') return false;
+        const dType = readStrField(df.type) || 'pulsa';
+        if (dType !== orderType) return false;
+        if (normPhone08(readStrField(df.targetNumber)) !== normTarget) return false;
+        if (readStrField(df.productId) === productId) return true;
+        return false;
+      });
+      if (dup) {
+        await firestoreCommit(baseUrl, headers, [{
+          update: {
+            name: `${docPrefix}/mpOrders/${orderId}`,
+            fields: {
+              status: { stringValue: 'Gagal' },
+              replyMessage: { stringValue: 'Ditolak (Aturan NJ Pulsa): Nomor & nominal sama sudah ada transaksi hari ini.' },
+              completedAt: { integerValue: String(Date.now()) }
+            }
+          },
+          updateMask: { fieldPaths: ['status', 'replyMessage', 'completedAt'] }
+        }]);
+        return jsonResponse({ ok: false, error: 'Ditolak: Nomor dan nominal sama sudah ada transaksi hari ini (aturan NJ Pulsa).' }, 409);
+      }
+    }
+
+    const fonnteToken = readStrField(gwDoc?.fields?.fonnteToken).trim();
+    const centerNumber = normalize62(readStrField(gwDoc?.fields?.centerNumber) || DEFAULT_CENTER) || DEFAULT_CENTER;
+    if (!fonnteToken) {
+      return jsonResponse({ ok: false, error: 'Gateway pengiriman belum diatur Admin Toko Modern.' }, 503);
+    }
+
+    const form = new URLSearchParams();
+    form.append('target', centerNumber);
+    form.append('message', waCode);
+    form.append('countryCode', '62');
+    const fRes = await fetch('https://api.fonnte.com/send', {
+      method: 'POST',
+      headers: { Authorization: fonnteToken },
+      body: form
+    });
+    const fJson = await fRes.json().catch(() => ({}));
+    const sentOk = !!(fRes.ok && fJson.status !== false);
+
+    await firestoreCommit(baseUrl, headers, [{
+      update: {
+        name: `${docPrefix}/mpOrders/${orderId}`,
+        fields: {
+          fonnteSent: { booleanValue: sentOk },
+          fonnteStatusText: { stringValue: sentOk ? 'Diproses otomatis oleh sistem' : (fJson.reason || 'Gagal kirim ke center') },
+          modalPrice: { integerValue: String(modalPrice) },
+          systemFee: { integerValue: String(systemFee) },
+          masterMarkup: { integerValue: String(masterMarkup) },
+          totalCharge: { integerValue: String(totalCharge) }
+        }
+      },
+      updateMask: { fieldPaths: ['fonnteSent', 'fonnteStatusText', 'modalPrice', 'systemFee', 'masterMarkup', 'totalCharge'] }
+    }]);
+
+    if (!sentOk) {
+      return jsonResponse({ ok: false, error: fJson.reason || 'Gagal meneruskan pesanan ke server.' }, 502);
+    }
+    return jsonResponse({ ok: true, orderId, status: 'Pending', message: 'Transaksi sedang diproses.' });
+  } catch (err) {
+    console.error('handleMasterPulsaSubmit error:', err);
+    return jsonResponse({ ok: false, error: err.message }, 500);
+  }
+}
+
+async function tryMatchAndCompleteMpOrder(parsed, message, sender62, baseUrl, docPrefix, headers) {
+  const pendingDocs = await firestoreRunQuery(baseUrl, headers, {
+    from: [{ collectionId: 'mpOrders' }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: 'status' },
+        op: 'EQUAL',
+        value: { stringValue: 'Pending' }
+      }
+    },
+    limit: 50
+  });
+  if (pendingDocs.length === 0) return null;
+  pendingDocs.sort((a, b) => readNumField(a.fields?.createdAt) - readNumField(b.fields?.createdAt));
+
+  const msgUpper = message.toUpperCase();
+  const matchedDoc = pendingDocs.find(doc => {
+    const targetNorm = normalizePhoneDigits(readStrField(doc.fields?.targetNumber));
+    if (targetNorm && parsed.numbers.includes(targetNorm)) return true;
+    const waCode = readStrField(doc.fields?.waCode).split('.')[0].toUpperCase();
+    if (waCode && targetNorm && msgUpper.includes(waCode) && message.includes(targetNorm.slice(-6))) return true;
+    return false;
+  });
+  if (!matchedDoc) return null;
+
+  const orderName = matchedDoc.name;
+  const f = matchedDoc.fields || {};
+  const productName = readStrField(f.productName) || 'Produk PPOB';
+  const targetNumber = readStrField(f.targetNumber);
+  const userId = readStrField(f.userId);
+  const userRole = readStrField(f.userRole) || 'master';
+  const userBrandRaw = readStrField(f.userBrand).trim() || readStrField(f.userName).trim() || 'MASTER PULSA';
+  const masterId = readStrField(f.masterId);
+  const totalCharge = readNumField(f.totalCharge);
+  const systemFee = f.systemFee !== undefined ? readNumField(f.systemFee) : 100;
+  const masterMarkup = readNumField(f.masterMarkup);
+  const nowMs = Date.now();
+
+  if (parsed.isFail) {
+    const replyMessage = `[${userBrandRaw}] Transaksi ${productName} ke ${targetNumber} Gagal. Saldo deposit tidak terpotong.`;
+    await firestoreCommit(baseUrl, headers, [{
+      update: {
+        name: orderName,
+        fields: {
+          status: { stringValue: 'Gagal' },
+          replyMessage: { stringValue: replyMessage },
+          completedAt: { integerValue: String(nowMs) },
+          autoCompletedBy: { stringValue: 'fonnte-webhook' }
+        }
+      },
+      updateMask: { fieldPaths: ['status', 'replyMessage', 'completedAt', 'autoCompletedBy'] }
+    }]);
+    await writeWebhookLog(baseUrl, docPrefix, headers, {
+      sender: sender62,
+      message,
+      result: `MP [${userBrandRaw}] GAGAL: ${productName} (${targetNumber})`
+    });
+    return jsonResponse({ ok: true, matched: true, collection: 'mpOrders', status: 'Gagal' });
+  }
+
+  const buyerDoc = await firestoreGetDoc(baseUrl, headers, `mpUsers/${userId}`);
+  if (!buyerDoc) return jsonResponse({ ok: false, error: `mpUsers/${userId} tidak ditemukan` });
+  const currentDeposit = readNumField(buyerDoc.fields?.depositSaldo);
+  if (currentDeposit < totalCharge) {
+    return jsonResponse({ ok: false, error: `Saldo deposit tidak cukup (${currentDeposit} < ${totalCharge})` });
+  }
+
+  const writes = [
+    {
+      transform: {
+        document: `${docPrefix}/mpUsers/${userId}`,
+        fieldTransforms: [
+          { fieldPath: 'depositSaldo', increment: { integerValue: String(-totalCharge) } }
+        ]
+      }
+    },
+    {
+      transform: {
+        document: `${docPrefix}/settings/adminSaldo`,
+        fieldTransforms: [
+          { fieldPath: 'saldo', increment: { integerValue: String(systemFee) } }
+        ]
+      }
+    }
+  ];
+
+  if (userRole === 'agen' && masterId && masterMarkup > 0) {
+    writes.push({
+      transform: {
+        document: `${docPrefix}/mpUsers/${masterId}`,
+        fieldTransforms: [
+          { fieldPath: 'labaMarkup', increment: { integerValue: String(masterMarkup) } }
+        ]
+      }
+    });
+  }
+
+  const snPart = parsed.sn ? ` SN/Token: ${parsed.sn}` : '';
+  const brandName = readStrField(buyerDoc.fields?.brandName).trim() || userBrandRaw;
+  const replyMessage = `[${brandName}] Transaksi ${productName} ke ${targetNumber} Berhasil. Saldo deposit terpotong ${formatRupiah(totalCharge)}.${snPart} — Terima kasih telah bertransaksi di ${brandName}.`;
+
+  writes.push({
+    update: {
+      name: orderName,
+      fields: {
+        status: { stringValue: 'Berhasil' },
+        replyMessage: { stringValue: replyMessage },
+        completedAt: { integerValue: String(nowMs) },
+        autoCompletedBy: { stringValue: 'fonnte-webhook' }
+      }
+    },
+    updateMask: { fieldPaths: ['status', 'replyMessage', 'completedAt', 'autoCompletedBy'] }
+  });
+
+  await firestoreCommit(baseUrl, headers, writes);
+  await writeWebhookLog(baseUrl, docPrefix, headers, {
+    sender: sender62,
+    message,
+    result: `MP [${brandName}] BERHASIL: ${productName} (${targetNumber}) | Fee Rp ${systemFee}`
+  });
+
+  return jsonResponse({
+    ok: true,
+    matched: true,
+    collection: 'mpOrders',
+    status: 'Berhasil',
+    orderId: orderName.split('/').pop(),
+    systemFee,
+    masterMarkup
+  });
 }
