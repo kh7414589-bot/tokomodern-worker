@@ -1,5 +1,6 @@
 const DEFAULT_CENTER = '6282229999020';
 const ADMIN_ID = 'ADMIN';
+const ADMIN_WA = '6281346657177';
 const DEFAULT_PPOB_COMMISSION = 100;
 
 function pemToArrayBuffer(pem) {
@@ -229,6 +230,9 @@ export default {
 
       if (body && body.action === 'mp-submit') {
         return await handleMasterPulsaSubmit(body, baseUrl, docPrefix, headers);
+      }
+      if (body && body.action === 'ewallet-notify') {
+        return await handleEwalletNotify(body, baseUrl, docPrefix, headers);
       }
       const sender62 = normalize62(body.sender || body.pengirim || '');
       const message = String(body.message || body.pesan || '').trim();
@@ -1011,4 +1015,94 @@ async function handleAdmin2FA(body, env) {
     }
   }
   return jsonResponse({ ok: false, enabled: true, verified: false, error: 'Kode Google Authenticator salah atau sudah kedaluwarsa.' }, 401);
+}
+
+async function sendFonnteTextWorker(fonnteToken, target, message) {
+  const form = new URLSearchParams();
+  form.append('target', target);
+  form.append('message', message);
+  form.append('countryCode', '62');
+  const res = await fetch('https://api.fonnte.com/send', {
+    method: 'POST',
+    headers: { Authorization: fonnteToken },
+    body: form
+  });
+  const json = await res.json().catch(() => ({}));
+  return !!(res.ok && json.status !== false);
+}
+
+async function handleEwalletNotify(body, baseUrl, docPrefix, headers) {
+  try {
+    const orderId = String(body.orderId || '').trim();
+    if (!orderId) return jsonResponse({ ok: false, error: 'orderId wajib diisi.' }, 400);
+
+    const [orderDoc, gwDoc] = await Promise.all([
+      firestoreGetDoc(baseUrl, headers, `ewalletOrders/${orderId}`),
+      firestoreGetDoc(baseUrl, headers, 'settings/waGateway')
+    ]);
+    if (!orderDoc || !orderDoc.fields) {
+      return jsonResponse({ ok: false, error: 'Order E-Wallet tidak ditemukan.' }, 404);
+    }
+
+    const fonnteToken = readStrField(gwDoc?.fields?.fonnteToken).trim();
+    if (!fonnteToken) {
+      return jsonResponse({ ok: false, error: 'Token Fonnte belum diatur di Admin.' }, 500);
+    }
+
+    const f = orderDoc.fields;
+    const provider = readStrField(f.provider) || 'E-Wallet';
+    const targetNumber = readStrField(f.targetNumber) || '-';
+    const nominal = readNumField(f.nominal);
+    const biayaAdmin = readNumField(f.biayaAdmin);
+    const totalCharge = readNumField(f.totalCharge);
+    const modalFee = readNumField(f.modalFee);
+    const source = readStrField(f.source) || 'toko_modern';
+    const userRole = readStrField(f.userRole) || 'member';
+    const userName = readStrField(f.userName) || 'Pengguna';
+    const userPhone = normalize62(readStrField(f.userPhone) || '');
+    const brandName = readStrField(f.brandName) || (source === 'master_pulsa' ? 'MASTER PULSA' : 'TOKO MODERN AFILIATTE');
+
+    const sourceLabel = source === 'master_pulsa'
+      ? `MASTER PULSA (${userRole === 'agen' ? 'AGEN' : 'MASTER'} - ${brandName})`
+      : 'TOKO MODERN AFILIATTE';
+
+    const adminMsg = [
+      `🔔 *TOP UP E-WALLET BARU (MANUAL)*`,
+      `Sumber: *${sourceLabel}*`,
+      `Pemesan: *${userName}* (${userPhone || '-'})`,
+      `────────────────`,
+      `E-Wallet: *${provider}*`,
+      `No Tujuan: *${targetNumber}*`,
+      `Nominal: *${formatRupiah(nominal)}*`,
+      `Biaya Admin Pelanggan: *${formatRupiah(biayaAdmin)}*`,
+      `Modal Fee: *${formatRupiah(modalFee)}*`,
+      `Potong Saldo Pemesan: *${formatRupiah(totalCharge)}*`,
+      `────────────────`,
+      `⚡ Segera proses manual lalu klik *Selesai* atau *Gagal* di Dashboard Admin Toko Modern (Menu PPOB).`,
+      `ID Order: ${orderId}`
+    ].join('\n');
+
+    const adminSent = await sendFonnteTextWorker(fonnteToken, ADMIN_WA, adminMsg);
+
+    const autoReplyText = `[${brandName}] Mohon menunggu beberapa saat, transaksi top up ${provider} ${formatRupiah(nominal)} ke ${targetNumber} sedang di proses.`;
+    if (userPhone && userPhone !== ADMIN_WA) {
+      await sendFonnteTextWorker(fonnteToken, userPhone, autoReplyText);
+    }
+
+    await firestoreCommit(baseUrl, headers, [{
+      update: {
+        name: `${docPrefix}/ewalletOrders/${orderId}`,
+        fields: {
+          adminNotifiedAt: { integerValue: String(Date.now()) },
+          adminNotifiedWa: { stringValue: ADMIN_WA },
+          adminNotifiedOk: { booleanValue: adminSent }
+        }
+      },
+      updateMask: { fieldPaths: ['adminNotifiedAt', 'adminNotifiedWa', 'adminNotifiedOk'] }
+    }]);
+
+    return jsonResponse({ ok: true, notified: adminSent, adminWa: ADMIN_WA }, 200);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err?.message || err) }, 500);
+  }
 }
