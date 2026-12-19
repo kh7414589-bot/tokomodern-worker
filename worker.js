@@ -234,6 +234,9 @@ export default {
       if (body && body.action === 'ewallet-notify') {
         return await handleEwalletNotify(body, baseUrl, docPrefix, headers);
       }
+      if (body && body.action === 'digital-app-notify') {
+        return await handleDigitalAppNotify(body, baseUrl, docPrefix, headers);
+      }
       const sender62 = normalize62(body.sender || body.pengirim || '');
       const message = String(body.message || body.pesan || '').trim();
       if (!sender62 || !message) {
@@ -1029,6 +1032,133 @@ async function sendFonnteTextWorker(fonnteToken, target, message) {
   });
   const json = await res.json().catch(() => ({}));
   return !!(res.ok && json.status !== false);
+}
+
+
+async function handleDigitalAppNotify(body, baseUrl, docPrefix, headers) {
+  try {
+    const orderId = String(body.orderId || '').trim();
+    if (!orderId) return jsonResponse({ ok: false, error: 'orderId wajib diisi.' }, 400);
+
+    const [orderDoc, gwDoc] = await Promise.all([
+      firestoreGetDoc(baseUrl, headers, `orders/${orderId}`),
+      firestoreGetDoc(baseUrl, headers, 'settings/waGateway')
+    ]);
+    if (!orderDoc || !orderDoc.fields) {
+      return jsonResponse({ ok: false, error: 'Order tidak ditemukan.' }, 404);
+    }
+
+    const fonnteToken = readStrField(gwDoc?.fields?.fonnteToken).trim();
+    if (!fonnteToken) {
+      return jsonResponse({ ok: false, error: 'Token Fonnte belum diatur di Admin.' }, 500);
+    }
+
+    const f = orderDoc.fields;
+    const source = readStrField(f.source) || 'toko_modern';
+    const brandName = readStrField(f.brandName) || (source === 'master_pulsa_app' ? 'MASTER PULSA' : 'TOKO MODERN AFFILIATE');
+    const userId = readStrField(f.userId) || '';
+    const userName = readStrField(f.userName) || 'Pelanggan';
+    let userPhone = normalize62(readStrField(f.userPhone) || '');
+
+    if (!userPhone && userId) {
+      const userDoc = await firestoreGetDoc(baseUrl, headers, `users/${userId}`);
+      if (userDoc?.fields) {
+        userPhone = normalize62(readStrField(userDoc.fields.phone) || '');
+      }
+    }
+
+    // Ekstrak daftar item digital + link + kode akses
+    const lines = [];
+    if (source === 'master_pulsa_app') {
+      const pName = readStrField(f.productName) || 'Aplikasi';
+      const pLink = readStrField(f.productLink) || '';
+      const aCode = readStrField(f.accessCode) || '';
+      if (pLink || aCode) {
+        lines.push(`📱 *${pName}*`);
+        if (aCode) lines.push(`🔑 Kode Akses: *${aCode}*`);
+        if (pLink) lines.push(`🔗 Link Akses: ${pLink}`);
+      }
+    } else {
+      const dcVals = f.deliveredCodes?.arrayValue?.values || [];
+      for (const entry of dcVals) {
+        const mf = entry?.mapValue?.fields || {};
+        const pName = readStrField(mf.productName) || 'Aplikasi';
+        const pLink = readStrField(mf.link) || '';
+        const codesArr = (mf.codes?.arrayValue?.values || []).map(v => v.stringValue || '').filter(Boolean);
+        lines.push(`📱 *${pName}*`);
+        if (codesArr.length > 0) lines.push(`🔑 Kode Akses: *${codesArr.join(', ')}*`);
+        if (pLink) lines.push(`🔗 Link Akses: ${pLink}`);
+        lines.push('');
+      }
+      // Fallback: jika tidak ada deliveredCodes tapi ada items dengan link
+      if (lines.length === 0) {
+        const itemVals = f.items?.arrayValue?.values || [];
+        for (const it of itemVals) {
+          const imf = it?.mapValue?.fields || {};
+          const pName = readStrField(imf.name) || 'Produk';
+          const pLink = readStrField(imf.link) || '';
+          if (pLink) {
+            lines.push(`📱 *${pName}*`);
+            lines.push(`🔗 Link Akses: ${pLink}`);
+            lines.push('');
+          }
+        }
+      }
+    }
+
+    if (lines.length === 0) {
+      return jsonResponse({ ok: true, skipped: true, reason: 'Tidak ada link atau kode akses pada order ini.' }, 200);
+    }
+
+    const total = readNumField(f.total) || readNumField(f.depositPaid) || 0;
+    const buyerMsg = [
+      `✅ *TRANSAKSI BERHASIL - ${brandName}*`,
+      ``,
+      `Halo *${userName}*, terima kasih telah berbelanja! Berikut detail akses aplikasi Anda:`,
+      `────────────────`,
+      ...lines,
+      `────────────────`,
+      `💰 Total: *${formatRupiah(total)}*`,
+      `🆔 ID Order: ${orderId}`,
+      ``,
+      `Simpan pesan ini baik-baik. Jika ada kendala akses, balas pesan ini atau hubungi Admin.`
+    ].join('\n').replace(/\n{3,}/g, '\n\n');
+
+    let buyerSent = false;
+    if (userPhone) {
+      buyerSent = await sendFonnteTextWorker(fonnteToken, userPhone, buyerMsg);
+    }
+
+    const adminMsg = [
+      `🔔 *ORDER APLIKASI DIGITAL (AUTO-WA)*`,
+      `Sumber: *${source === 'master_pulsa_app' ? 'MASTER PULSA' : 'TOKO MODERN'}*`,
+      `Pembeli: *${userName}* (${userPhone || '-'})`,
+      `Total: *${formatRupiah(total)}*`,
+      `────────────────`,
+      ...lines,
+      `────────────────`,
+      `Status Auto-WA ke Pembeli: *${buyerSent ? 'TERKIRIM ✅' : 'GAGAL ❌'}*`,
+      `ID Order: ${orderId}`
+    ].join('\n').replace(/\n{3,}/g, '\n\n');
+
+    const adminSent = await sendFonnteTextWorker(fonnteToken, ADMIN_WA, adminMsg);
+
+    await firestoreCommit(baseUrl, headers, [{
+      update: {
+        name: `${docPrefix}/orders/${orderId}`,
+        fields: {
+          waBuyerSent: { booleanValue: buyerSent },
+          waBuyerSentAt: { integerValue: String(Date.now()) },
+          waAdminNotified: { booleanValue: adminSent }
+        }
+      },
+      updateMask: { fieldPaths: ['waBuyerSent', 'waBuyerSentAt', 'waAdminNotified'] }
+    }]);
+
+    return jsonResponse({ ok: true, buyerSent, adminSent, userPhone }, 200);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err.message || 'Gagal kirim WA aplikasi digital.' }, 500);
+  }
 }
 
 async function handleEwalletNotify(body, baseUrl, docPrefix, headers) {
