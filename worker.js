@@ -237,6 +237,9 @@ export default {
       if (body && body.action === 'digital-app-notify') {
         return await handleDigitalAppNotify(body, baseUrl, docPrefix, headers);
       }
+      if (body && body.action === 'admin-event-notify') {
+        return await handleAdminEventNotify(body, baseUrl, docPrefix, headers);
+      }
       const sender62 = normalize62(body.sender || body.pengirim || '');
       const message = String(body.message || body.pesan || '').trim();
       if (!sender62 || !message) {
@@ -1158,6 +1161,37 @@ async function handleDigitalAppNotify(body, baseUrl, docPrefix, headers) {
     return jsonResponse({ ok: true, buyerSent, adminSent, userPhone }, 200);
   } catch (err) {
     return jsonResponse({ ok: false, error: err.message || 'Gagal kirim WA aplikasi digital.' }, 500);
+  }
+}
+
+
+async function handleAdminEventNotify(body, baseUrl, docPrefix, headers) {
+  try {
+    const title = String(body.title || 'NOTIFIKASI ADMIN').trim().slice(0, 120);
+    const details = String(body.details || '').trim().slice(0, 1200);
+    const source = String(body.source || 'TOKO MODERN AFFILIATE').trim().slice(0, 80);
+    if (!details) return jsonResponse({ ok: false, error: 'details wajib diisi.' }, 400);
+
+    const gwDoc = await firestoreGetDoc(baseUrl, headers, 'settings/waGateway');
+    const fonnteToken = readStrField(gwDoc?.fields?.fonnteToken).trim();
+    if (!fonnteToken) {
+      return jsonResponse({ ok: false, error: 'Token Fonnte belum diatur di Admin.' }, 500);
+    }
+
+    const msg = [
+      `🔔 *${title}*`,
+      `Sumber: *${source}*`,
+      `────────────────`,
+      details,
+      `────────────────`,
+      `🕒 ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB`,
+      `⚡ Notifikasi ini aktif otomatis meski Admin sedang logout.`
+    ].join('\n');
+
+    const sent = await sendFonnteTextWorker(fonnteToken, ADMIN_WA, msg);
+    return jsonResponse({ ok: true, sent, adminWa: ADMIN_WA }, 200);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err.message || 'Gagal kirim notif admin.' }, 500);
   }
 }
 
