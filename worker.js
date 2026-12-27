@@ -596,14 +596,21 @@ async function runDailyMotivasiCron(env) {
       'Halo',
       'Semoga harimu berkah'
     ];
+    const blockedPhonesList = readStrArrayField(motDoc.fields?.blockedPhones);
+    const blockedPhones = new Set(blockedPhonesList.map(p => normalize62(p)).filter(Boolean));
     const seenPhones = new Set();
     const recipients = [];
 
     for (const u of allUserDocs) {
       const f = u.fields || {};
       if (readBoolField(f.waMotivasiOptOut, false)) continue;
+      if (readBoolField(f.deleted, false) || readBoolField(f.isDeleted, false) || readBoolField(f.blocked, false)) continue;
+      if (f.active !== undefined && !readBoolField(f.active, true)) continue;
+      const uStatus = readStrField(f.status).trim().toLowerCase();
+      if (['deleted','inactive','nonaktif','banned','blocked','hapus'].includes(uStatus)) continue;
       const phone = normalize62(readStrField(f.phone));
       if (!phone || phone.length < 10 || !phone.startsWith('628')) continue;
+      if (blockedPhones.has(phone)) continue;
       if (seenPhones.has(phone)) continue;
       seenPhones.add(phone);
       const rawName = readStrField(f.name) || 'Mitra';
