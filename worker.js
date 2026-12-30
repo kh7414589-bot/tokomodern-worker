@@ -1207,6 +1207,54 @@ async function handleEwalletNotify(body, baseUrl, docPrefix, headers) {
     const orderId = String(body.orderId || '').trim();
     if (!orderId) return jsonResponse({ ok: false, error: 'orderId wajib diisi.' }, 400);
 
+    if (String(body.kind || '') === 'qris_bayar') {
+      const [qbDoc, gwDoc] = await Promise.all([
+        firestoreGetDoc(baseUrl, headers, `qrisBayarOrders/${orderId}`),
+        firestoreGetDoc(baseUrl, headers, 'settings/waGateway')
+      ]);
+      if (!qbDoc || !qbDoc.fields) {
+        return jsonResponse({ ok: false, error: 'Order Bayar QRIS tidak ditemukan.' }, 404);
+      }
+      const fonnteToken = readStrField(gwDoc?.fields?.fonnteToken).trim();
+      if (!fonnteToken) {
+        return jsonResponse({ ok: false, error: 'Token Fonnte belum diatur di Admin.' }, 500);
+      }
+      const f = qbDoc.fields;
+      const userName = readStrField(f.userName) || 'Mitra';
+      const userPhone = normalize62(readStrField(f.userPhone) || '');
+      const nominal = readNumField(f.nominal);
+      const biayaAdmin = readNumField(f.biayaAdmin);
+      const totalCharge = readNumField(f.totalCharge) || (nominal + biayaAdmin);
+      const adminMsg = [
+        `📷 *BAYAR QRIS BARU (SHOPEEPAY MANUAL)*`,
+        `Pemesan: *${userName}* (${userPhone || '-'})`,
+        `────────────────`,
+        `Nominal QRIS: *${formatRupiah(nominal)}*`,
+        `Biaya Admin: *${formatRupiah(biayaAdmin)}*`,
+        `Potong Saldo Utama: *${formatRupiah(totalCharge)}*`,
+        `────────────────`,
+        `⚡ Buka tombol melayang *Admin* → tab *Bayar QRIS* → Unduh QRIS → Buka ShopeePay → Selesai (Tempel Ref).`,
+        `ID Order: ${orderId}`
+      ].join('\n');
+      const adminSent = await sendFonnteTextWorker(fonnteToken, ADMIN_WA, adminMsg);
+      if (userPhone && userPhone !== ADMIN_WA) {
+        const autoReplyText = `[TOKO MODERN AFFILIATE] Permintaan Bayar QRIS ${formatRupiah(nominal)} sedang diproses Admin. Mohon menunggu konfirmasi.`;
+        await sendFonnteTextWorker(fonnteToken, userPhone, autoReplyText);
+      }
+      await firestoreCommit(baseUrl, headers, [{
+        update: {
+          name: `${docPrefix}/qrisBayarOrders/${orderId}`,
+          fields: {
+            adminNotifiedAt: { integerValue: String(Date.now()) },
+            adminNotifiedWa: { stringValue: ADMIN_WA },
+            adminNotifiedOk: { booleanValue: adminSent }
+          }
+        },
+        updateMask: { fieldPaths: ['adminNotifiedAt', 'adminNotifiedWa', 'adminNotifiedOk'] }
+      }]);
+      return jsonResponse({ ok: true, kind: 'qris_bayar', adminNotified: adminSent });
+    }
+
     const [orderDoc, gwDoc] = await Promise.all([
       firestoreGetDoc(baseUrl, headers, `ewalletOrders/${orderId}`),
       firestoreGetDoc(baseUrl, headers, 'settings/waGateway')
